@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>BUG DODGE — built from one prompt</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #0d0d1a; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 0.5625));
+    height: min(100vh, calc(100vw * 1.77777778));
+    background: #14142b;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="540" height="960"></canvas>
+<script>
+"use strict";
+// BUG DODGE — a tiny browser game built from one prompt:
+//   "Build me a tiny browser game: dodge the bugs, catch the coins."
+// Move the little robot, catch coins (+10), dodge the bugs (3 lives).
+// Arrow keys / A D / drag to move. ?auto=1 plays itself (attract mode).
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const W = 540, H = 960;
+const params = new URLSearchParams(location.search);
+const AUTO = params.get("auto") === "1";
+
+const state = {
+  mode: AUTO ? "play" : "title",   // title | play | over
+  score: 0,
+  best: 0,
+  lives: 3,
+  level: 1,
+  time: 0,
+  spawnT: 0,
+  shake: 0,
+  flash: 0,
+  coins: [],
+  bugs: [],
+  particles: [],
+  floats: [],
+};
+try { state.best = parseInt(localStorage.getItem("bugdodge-best") || "0", 10) || 0; } catch (e) {}
+
+const player = { x: W / 2, y: 860, w: 64, h: 70, vx: 0, targetX: W / 2, invuln: 0 };
+const keys = {};
+
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+function rand(lo, hi) { return lo + Math.random() * (hi - lo); }
+function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+
+function spawnCoin() {
+  state.coins.push({ x: rand(36, W - 36), y: -30, vy: rand(150, 210) + state.level * 12, r: 20, spin: rand(0, Math.PI * 2) });
+}
+function spawnBug() {
+  const big = Math.random() < 0.18;
+  state.bugs.push({
+    x: rand(34, W - 34), y: -34, vy: rand(170, 250) + state.level * 16,
+    vx: rand(-40, 40), r: big ? 30 : 22, wob: rand(0, Math.PI * 2), big,
+  });
+}
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, Math.PI * 2), sp = rand(60, 260);
+    state.particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 60, life: rand(0.35, 0.7), t: 0, color, r: rand(3, 7) });
+  }
+}
+function floatText(x, y, text, color) {
+  state.floats.push({ x, y, text, color, t: 0, life: 0.9 });
+}
+
+function resetGame() {
+  state.score = 0; state.lives = 3; state.level = 1; state.time = 0;
+  state.coins = []; state.bugs = []; state.particles = []; state.floats = [];
+  player.x = W / 2; player.targetX = W / 2; player.invuln = 0;
+  state.mode = "play";
+}
+
+// The attract-mode brain: chase the lowest coin, sidestep the lowest bug.
+function autoSteer(dt) {
+  let tx = player.x;
+  let coin = null;
+  for (const c of state.coins) if (!coin || c.y > coin.y) coin = c;
+  let threat = null;
+  for (const b of state.bugs) {
+    if (b.y > player.y - 260 && b.y < player.y + 40 && (!threat || b.y > threat.y)) threat = b;
+  }
+  if (threat && Math.abs(threat.x - player.x) < 110) {
+    tx = threat.x < player.x ? threat.x + 150 : threat.x - 150;
+  } else if (coin) {
+    tx = coin.x;
+  }
+  player.targetX = clamp(tx, 40, W - 40);
+  const dx = player.targetX - player.x;
+  player.x += clamp(dx, -560 * dt, 560 * dt);
+}
+
+function update(dt) {
+  state.time += dt;
+  state.level = 1 + Math.floor(state.score / 150);
+  if (state.flash > 0) state.flash -= dt;
+  if (state.shake > 0) state.shake -= dt;
+  if (player.invuln > 0) player.invuln -= dt;
+
+  if (AUTO) autoSteer(dt);
+  else {
+    if (keys.ArrowLeft || keys.KeyA) player.targetX -= 520 * dt;
+    if (keys.ArrowRight || keys.KeyD) player.targetX += 520 * dt;
+    player.targetX = clamp(player.targetX, 40, W - 40);
+    player.x += (player.targetX - player.x) * Math.min(1, dt * 14);
+  }
+
+  state.spawnT -= dt;
+  if (state.spawnT <= 0) {
+    state.spawnT = Math.max(0.28, 0.75 - state.level * 0.05);
+    if (Math.random() < 0.62) spawnCoin(); else spawnBug();
+    if (Math.random() < 0.3 + state.level * 0.04) spawnBug();
+  }
+
+  for (const c of state.coins) { c.y += c.vy * dt; c.spin += dt * 5; }
+  for (const b of state.bugs) {
+    b.y += b.vy * dt; b.x += b.vx * dt + Math.sin(b.wob += dt * 4) * 30 * dt;
+    if (b.x < 30 || b.x > W - 30) b.vx *= -1;
+  }
+  state.coins = state.coins.filter(c => c.y < H + 40);
+  state.bugs = state.bugs.filter(b => b.y < H + 50);
+
+  // Catch coins.
+  for (let i = state.coins.length - 1; i >= 0; i--) {
+    const c = state.coins[i];
+    if (Math.abs(c.x - player.x) < 52 && Math.abs(c.y - player.y) < 56) {
+      state.coins.splice(i, 1);
+      state.score += 10;
+      burst(c.x, c.y, "#ffd23f", 10);
+      floatText(c.x, c.y - 24, "+10", "#ffd23f");
+    }
+  }
+  // Hit a bug.
+  if (player.invuln <= 0) {
+    for (let i = state.bugs.length - 1; i >= 0; i--) {
+      const b = state.bugs[i];
+      if (Math.abs(b.x - player.x) < 50 && Math.abs(b.y - player.y) < 54) {
+        state.bugs.splice(i, 1);
+        state.lives -= 1;
+        state.shake = 0.35; state.flash = 0.25; player.invuln = 1.4;
+        burst(player.x, player.y, "#ff4d6d", 16);
+        floatText(player.x, player.y - 50, "OUCH!", "#ff4d6d");
+        if (state.lives <= 0) {
+          state.mode = "over";
+          if (state.score > state.best) {
+            state.best = state.score;
+            try { localStorage.setItem("bugdodge-best", String(state.best)); } catch (e) {}
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  for (const p of state.particles) { p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 420 * dt; }
+  state.particles = state.particles.filter(p => p.t < p.life);
+  for (const f of state.floats) { f.t += dt; f.y -= 46 * dt; }
+  state.floats = state.floats.filter(f => f.t < f.life);
+}
+
+function drawRobot(x, y) {
+  ctx.save();
+  ctx.translate(x, y);
+  if (player.invuln > 0 && state.mode === "play" && Math.floor(state.time * 12) % 2 === 0) ctx.globalAlpha = 0.35;
+  // Antenna.
+  ctx.strokeStyle = "#8ecae6"; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(0, -34); ctx.lineTo(0, -48); ctx.stroke();
+  ctx.fillStyle = "#ff4d6d";
+  ctx.beginPath(); ctx.arc(0, -52, 6, 0, Math.PI * 2); ctx.fill();
+  // Body.
+  ctx.fillStyle = "#4cc9f0";
+  ctx.beginPath(); ctx.roundRect(-30, -32, 60, 58, 12); ctx.fill();
+  ctx.fillStyle = "#3a86ff";
+  ctx.beginPath(); ctx.roundRect(-30, 8, 60, 18, 8); ctx.fill();
+  // Eyes.
+  ctx.fillStyle = "#fff";
+  ctx.beginPath(); ctx.arc(-12, -12, 9, 0, Math.PI * 2); ctx.arc(12, -12, 9, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#191419";
+  ctx.beginPath(); ctx.arc(-10, -12, 4, 0, Math.PI * 2); ctx.arc(14, -12, 4, 0, Math.PI * 2); ctx.fill();
+  // Smile.
+  ctx.strokeStyle = "#191419"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, 2, 10, 0.15 * Math.PI, 0.85 * Math.PI); ctx.stroke();
+  ctx.restore();
+}
+function drawBug(b) {
+  ctx.save(); ctx.translate(b.x, b.y);
+  ctx.strokeStyle = "#2b2b2b"; ctx.lineWidth = 3;
+  for (let i = -1; i <= 1; i++) {
+    ctx.beginPath(); ctx.moveTo(i * 12, -6); ctx.lineTo(i * 18, -22); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(i * 12, 8); ctx.lineTo(i * 18, 24); ctx.stroke();
+  }
+  ctx.fillStyle = b.big ? "#d90429" : "#ef233c";
+  ctx.beginPath(); ctx.ellipse(0, 0, b.r, b.r * 0.82, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#2b2b2b";
+  ctx.beginPath(); ctx.arc(0, -b.r * 0.45, b.r * 0.55, 0, Math.PI); ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.beginPath(); ctx.arc(-8, -8, 5, 0, Math.PI * 2); ctx.arc(8, -8, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#191419";
+  ctx.beginPath(); ctx.arc(-7, -8, 2.5, 0, Math.PI * 2); ctx.arc(9, -8, 2.5, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawCoin(c) {
+  ctx.save(); ctx.translate(c.x, c.y);
+  const sq = Math.abs(Math.cos(c.spin));
+  ctx.scale(0.4 + 0.6 * sq, 1);
+  ctx.fillStyle = "#ffd23f";
+  ctx.beginPath(); ctx.arc(0, 0, c.r, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#e09f00"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, 0, c.r - 3, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = "#e09f00";
+  ctx.font = "bold 26px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText("$", 0, 1);
+  ctx.restore();
+}
+function drawHeart(x, y, s, filled) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(s, s);
+  ctx.fillStyle = filled ? "#ff4d6d" : "rgba(255,255,255,0.18)";
+  ctx.beginPath();
+  ctx.moveTo(0, 8);
+  ctx.bezierCurveTo(-12, -4, -8, -12, 0, -5);
+  ctx.bezierCurveTo(8, -12, 12, -4, 0, 8);
+  ctx.fill(); ctx.restore();
+}
+function drawBackground() {
+  ctx.fillStyle = "#14142b"; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = "rgba(255,255,255,0.05)"; ctx.lineWidth = 1;
+  for (let y = 0; y < H; y += 48) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+  for (let x = 0; x < W; x += 48) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  ctx.fillStyle = "rgba(255,255,255,0.06)";
+  for (let i = 0; i < 26; i++) {
+    const sx = (i * 173) % W, sy = (i * 97) % H;
+    ctx.fillRect(sx, sy, 3, 3);
+  }
+}
+function drawHUD() {
+  ctx.fillStyle = "#fff"; ctx.textAlign = "left"; ctx.textBaseline = "top";
+  ctx.font = "bold 30px sans-serif";
+  ctx.fillText("SCORE " + state.score, 20, 18);
+  ctx.font = "bold 20px sans-serif"; ctx.fillStyle = "rgba(255,255,255,0.65)";
+  ctx.fillText("LV " + state.level + "   BEST " + state.best, 20, 56);
+  for (let i = 0; i < 3; i++) drawHeart(W - 34 - i * 34, 34, 1.1, i < state.lives);
+}
+function draw() {
+  ctx.save();
+  if (state.shake > 0) ctx.translate(rand(-7, 7), rand(-7, 7));
+  drawBackground();
+  if (state.mode === "title") {
+    ctx.fillStyle = "#ffd23f"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.font = "bold 64px sans-serif";
+    ctx.fillText("BUG", W / 2, 300);
+    ctx.fillText("DODGE", W / 2, 372);
+    ctx.fillStyle = "#4cc9f0"; ctx.font = "bold 26px sans-serif";
+    ctx.fillText("one prompt. one game.", W / 2, 440);
+    drawRobot(W / 2, 560);
+    ctx.fillStyle = "#fff"; ctx.font = "bold 26px sans-serif";
+    ctx.fillText(AUTO ? "watch it play itself" : "press SPACE or tap to play", W / 2, 700);
+    ctx.fillStyle = "rgba(255,255,255,0.6)"; ctx.font = "20px sans-serif";
+    ctx.fillText("catch coins +10   dodge the bugs", W / 2, 748);
+    ctx.fillText("3 lives. it gets faster.", W / 2, 780);
+  } else {
+    for (const c of state.coins) drawCoin(c);
+    for (const b of state.bugs) drawBug(b);
+    drawRobot(player.x, player.y);
+    for (const p of state.particles) {
+      ctx.globalAlpha = 1 - p.t / p.life;
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    for (const f of state.floats) {
+      ctx.globalAlpha = 1 - f.t / f.life;
+      ctx.fillStyle = f.color; ctx.font = "bold 26px sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(f.text, f.x, f.y);
+    }
+    ctx.globalAlpha = 1;
+    drawHUD();
+    if (state.mode === "over") {
+      ctx.fillStyle = "rgba(13,13,26,0.78)"; ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = "#ff4d6d"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.font = "bold 58px sans-serif";
+      ctx.fillText("GAME OVER", W / 2, 380);
+      ctx.fillStyle = "#fff"; ctx.font = "bold 34px sans-serif";
+      ctx.fillText("score " + state.score, W / 2, 460);
+      ctx.fillStyle = "#ffd23f"; ctx.font = "bold 26px sans-serif";
+      ctx.fillText("best " + state.best, W / 2, 510);
+      ctx.fillStyle = "#fff"; ctx.font = "24px sans-serif";
+      ctx.fillText(AUTO ? "the agent plays again…" : "press SPACE to play again", W / 2, 580);
+    }
+  }
+  if (state.flash > 0) {
+    ctx.fillStyle = "rgba(255,77,109," + (state.flash * 1.6) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+  ctx.restore();
+  ctx.fillStyle = "rgba(255,255,255,0.4)"; ctx.textAlign = "right"; ctx.textBaseline = "bottom";
+  ctx.font = "16px sans-serif";
+  ctx.fillText("made by an AI agent · make.fun", W - 14, H - 12);
+}
+
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (state.mode === "play") update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+addEventListener("keydown", (e) => {
+  keys[e.code] = true;
+  if (e.code === "Space" || e.code === "Enter") {
+    e.preventDefault();
+    if (state.mode !== "play") resetGame();
+  }
+  if (["ArrowLeft", "ArrowRight"].includes(e.code)) e.preventDefault();
+});
+addEventListener("keyup", (e) => { keys[e.code] = false; });
+cv.addEventListener("pointerdown", (e) => {
+  const r = cv.getBoundingClientRect();
+  player.targetX = (e.clientX - r.left) / r.width * W;
+  if (state.mode !== "play") resetGame();
+});
+cv.addEventListener("pointermove", (e) => {
+  if (e.buttons) {
+    const r = cv.getBoundingClientRect();
+    player.targetX = (e.clientX - r.left) / r.width * W;
+  }
+});
+// In attract mode the game restarts itself after a game over.
+setInterval(() => { if (AUTO && state.mode === "over") resetGame(); }, 2500);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
